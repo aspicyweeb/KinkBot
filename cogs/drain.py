@@ -1,6 +1,6 @@
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from discord.ui import Button, View
 import aiosqlite
 import datetime
@@ -48,6 +48,10 @@ class ApproveView(View):
 class Drain(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.check_timers.start()
+
+    def cog_unload(self):
+        self.check_timers.cancel()
 
     async def cog_load(self):
         async with aiosqlite.connect("drain.db") as db:
@@ -56,7 +60,8 @@ class Drain(commands.Cog):
                     user_id INTEGER PRIMARY KEY,
                     total REAL DEFAULT 0,
                     timer_end TEXT,
-                    restricted INTEGER DEFAULT 0
+                    restricted INTEGER DEFAULT 0,
+                    collateral TEXT
                 )
             """)
             await db.execute("""
@@ -67,27 +72,44 @@ class Drain(commands.Cog):
             """)
             await db.commit()
 
-    async def get_staff_channel(self, guild_id: int):
+    async def get_config(self, key: str):
         async with aiosqlite.connect("drain.db") as db:
-            async with db.execute(
-                "SELECT value FROM config WHERE key = ?", (f"staff_channel_{guild_id}",)
-            ) as cursor:
+            async with db.execute("SELECT value FROM config WHERE key = ?", (key,)) as cursor:
                 row = await cursor.fetchone()
-                return int(row[0]) if row else None
+                return row[0] if row else None
 
-    @app_commands.command(name="setstaffchannel", description="Set the channel where tribute approvals are sent")
-    @app_commands.describe(channel="Channel for approval requests")
-    @app_commands.default_permissions(administrator=True)
-    async def setstaffchannel(self, interaction: discord.Interaction, channel: discord.TextChannel):
+    async def set_config(self, key: str, value: str):
         async with aiosqlite.connect("drain.db") as db:
             await db.execute("""
                 INSERT INTO config (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value = ?
-            """, (f"staff_channel_{interaction.guild.id}", str(channel.id), str(channel.id)))
+            """, (key, value, value))
             await db.commit()
-        await interaction.response.send_message(
-            f"Staff channel set to {channel.mention}", ephemeral=True
-        )
+
+    @app_commands.command(name="setstaffchannel", description="Set channel for tribute approval requests")
+    @app_commands.describe(channel="Private staff channel")
+    @app_commands.default_permissions(administrator=True)
+    async def setstaffchannel(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        await self.set_config(f"staff_channel_{interaction.guild.id}", str(channel.id))
+        await interaction.response.send_message(f"Staff channel set to {channel.mention}", ephemeral=True)
+
+    @app_commands.command(name="setpublicchannel", description="Set channel where collateral gets posted")
+    @app_commands.describe(channel="Public channel for expired timers")
+    @app_commands.default_permissions(administrator=True)
+    async def setpublicchannel(self, interaction: discord.Interaction, channel: discord.TextChannel):
+        await self.set_config(f"public_channel_{interaction.guild.id}", str(channel.id))
+        await interaction.response.send_message(f"Public channel set to {channel.mention}", ephemeral=True)
+
+    @app_commands.command(name="setcollateral", description="Set your public collateral message")
+    @app_commands.describe(text="What gets posted if your timer expires")
+    async def setcollateral(self, interaction: discord.Interaction, text: str):
+        async with aiosqlite.connect("drain.db") as db:
+            await db.execute("""
+                INSERT INTO users (user_id, collateral) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET collateral = ?
+            """, (interaction.user.id, text, text))
+            await db.commit()
+        await interaction.response.send_message("Collateral saved.", ephemeral=True)
 
     @app_commands.command(name="tribute", description="Request a tribute log (needs staff approval)")
     @app_commands.describe(amount="Amount you sent")
@@ -96,15 +118,12 @@ class Drain(commands.Cog):
             await interaction.response.send_message("Amount must be positive.", ephemeral=True)
             return
 
-        channel_id = await self.get_staff_channel(interaction.guild.id)
+        channel_id = await self.get_config(f"staff_channel_{interaction.guild.id}")
         if not channel_id:
-            await interaction.response.send_message(
-                "No staff channel set. An admin needs to use `/setstaffchannel` first.",
-                ephemeral=True
-            )
+            await interaction.response.send_message("No staff channel set. Use `/setstaffchannel` first.", ephemeral=True)
             return
 
-        staff_channel = self.bot.get_channel(channel_id)
+        staff_channel = self.bot.get_channel(int(channel_id))
         if not staff_channel:
             await interaction.response.send_message("Staff channel not found.", ephemeral=True)
             return
@@ -121,15 +140,15 @@ class Drain(commands.Cog):
         user_id = interaction.user.id
         async with aiosqlite.connect("drain.db") as db:
             async with db.execute(
-                "SELECT total, timer_end, restricted FROM users WHERE user_id = ?", (user_id,)
+                "SELECT total, timer_end, restricted, collateral FROM users WHERE user_id = ?", (user_id,)
             ) as cursor:
                 row = await cursor.fetchone()
 
         if not row:
-            await interaction.response.send_message("No tributes logged yet.", ephemeral=True)
+            await interaction.response.send_message("No record yet.", ephemeral=True)
             return
 
-        total, timer_end_str, restricted = row
+        total, timer_end_str, restricted, collateral = row
         timer_end = datetime.datetime.fromisoformat(timer_end_str) if timer_end_str else None
         now = datetime.datetime.utcnow()
 
@@ -142,10 +161,40 @@ class Drain(commands.Cog):
             time_left = "Expired"
 
         status = "Restricted" if restricted else "Active"
+        coll = collateral or "None set"
         await interaction.response.send_message(
-            f"Total: ${total:.2f}\nTimer: {time_left}\nStatus: {status}",
+            f"Total: ${total:.2f}\nTimer: {time_left}\nStatus: {status}\nCollateral: {coll}",
             ephemeral=True
         )
+
+    @tasks.loop(minutes=2)
+    async def check_timers(self):
+        now = datetime.datetime.utcnow().isoformat()
+        async with aiosqlite.connect("drain.db") as db:
+            async with db.execute(
+                "SELECT user_id, collateral FROM users WHERE timer_end < ? AND restricted = 0 AND timer_end IS NOT NULL",
+                (now,)
+            ) as cursor:
+                expired = await cursor.fetchall()
+
+            for user_id, collateral in expired:
+                await db.execute("UPDATE users SET restricted = 1 WHERE user_id = ?", (user_id,))
+
+                for guild in self.bot.guilds:
+                    public_id = await self.get_config(f"public_channel_{guild.id}")
+                    if not public_id:
+                        continue
+                    channel = guild.get_channel(int(public_id))
+                    member = guild.get_member(user_id)
+                    if channel and member:
+                        msg = collateral or f"<@{user_id}> failed to tribute in time."
+                        await channel.send(f"**Collateral posted**\n{msg}\n(<@{user_id}>)")
+                        break
+            await db.commit()
+
+    @check_timers.before_loop
+    async def before_check(self):
+        await self.bot.wait_until_ready()
 
 async def setup(bot):
     await bot.add_cog(Drain(bot))

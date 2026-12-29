@@ -76,14 +76,13 @@ class ApproveView(View):
     async def post_collateral(self, interaction: discord.Interaction):
         async with aiosqlite.connect("drain.db") as db:
             async with db.execute(
-                "SELECT collateral FROM users WHERE user_id = ?", (self.user_id,)
+                "SELECT collateral, collateral_image FROM users WHERE user_id = ?", (self.user_id,)
             ) as cursor:
                 row = await cursor.fetchone()
                 collateral = row[0] if row and row[0] else f"<@{self.user_id}> collateral posted manually."
+                image_url = row[1] if row and row[1] else None
 
-            await db.execute(
-                "UPDATE users SET restricted = 1 WHERE user_id = ?", (self.user_id,)
-            )
+            await db.execute("UPDATE users SET restricted = 1 WHERE user_id = ?", (self.user_id,))
             await db.commit()
 
         public_channel = None
@@ -96,7 +95,10 @@ class ApproveView(View):
                     public_channel = interaction.client.get_channel(int(row[0]))
 
         if public_channel:
-            await public_channel.send(f"**Collateral posted**\n{collateral}\n(<@{self.user_id}>)")
+            embed = discord.Embed(description=f"**Collateral posted**\n{collateral}\n(<@{self.user_id}>)", color=0x2b2d31)
+            if image_url:
+                embed.set_image(url=image_url)
+            await public_channel.send(embed=embed)
             await interaction.response.send_message("Collateral posted.", ephemeral=True)
         else:
             await interaction.response.send_message("No public channel set.", ephemeral=True)
@@ -104,6 +106,49 @@ class ApproveView(View):
         for child in self.children:
             child.disabled = True
         await interaction.message.edit(view=self)
+
+class CollateralApprovalView(View):
+    def __init__(self, user_id: int, text: str, image_url: str):
+        super().__init__(timeout=None)
+        self.user_id = user_id
+        self.text = text
+        self.image_url = image_url
+
+    @discord.ui.button(label="Approve Collateral", style=discord.ButtonStyle.secondary, emoji="✅")
+    async def approve_coll(self, interaction: discord.Interaction, button: Button):
+        async with aiosqlite.connect("drain.db") as db:
+            await db.execute("""
+                INSERT INTO users (user_id, collateral, collateral_image)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    collateral = ?,
+                    collateral_image = ?
+            """, (self.user_id, self.text, self.image_url, self.text, self.image_url))
+            await db.commit()
+
+        await interaction.response.send_message(f"Collateral approved for <@{self.user_id}>.", ephemeral=True)
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+
+        try:
+            user = await interaction.client.fetch_user(self.user_id)
+            await user.send("Your collateral was approved.")
+        except:
+            pass
+
+    @discord.ui.button(label="Deny Collateral", style=discord.ButtonStyle.secondary, emoji="❌")
+    async def deny_coll(self, interaction: discord.Interaction, button: Button):
+        await interaction.response.send_message(f"Collateral denied for <@{self.user_id}>.", ephemeral=True)
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+
+        try:
+            user = await interaction.client.fetch_user(self.user_id)
+            await user.send("Your collateral submission was denied.")
+        except:
+            pass
 
 class Drain(commands.Cog):
     def __init__(self, bot):
@@ -121,7 +166,8 @@ class Drain(commands.Cog):
                     total REAL DEFAULT 0,
                     timer_end TEXT,
                     restricted INTEGER DEFAULT 0,
-                    collateral TEXT
+                    collateral TEXT,
+                    collateral_image TEXT
                 )
             """)
             await db.execute("""
@@ -181,16 +227,64 @@ class Drain(commands.Cog):
         await self.set_config("collateral_emote", emote)
         await interaction.response.send_message(f"Collateral emote set to {emote}", ephemeral=True)
 
-    @app_commands.command(name="setcollateral", description="Set your public collateral message")
-    @app_commands.describe(text="What gets posted if your timer expires")
-    async def setcollateral(self, interaction: discord.Interaction, text: str):
-        async with aiosqlite.connect("drain.db") as db:
-            await db.execute("""
-                INSERT INTO users (user_id, collateral) VALUES (?, ?)
-                ON CONFLICT(user_id) DO UPDATE SET collateral = ?
-            """, (interaction.user.id, text, text))
-            await db.commit()
-        await interaction.response.send_message("Collateral saved.", ephemeral=True)
+    @app_commands.command(name="collateraltemplate", description="Shows the collateral submission template")
+    async def collateraltemplate(self, interaction: discord.Interaction):
+        embed = discord.Embed(
+            title="Collateral Submission Template",
+            description=(
+                "When you run `/submitcollateral`, include:\n\n"
+                "**Photo:**\n"
+                "You holding a piece of paper (or phone screen) that clearly shows:\n"
+                "• Your Discord username\n"
+                "• Today’s date\n"
+                "• The text: “If I miss a tribute this gets posted”\n"
+                "• Optional: your face or body visible however you’re comfortable\n\n"
+                "**Text (copy and fill in):**\n"
+                "```\n"
+                "Discord: \n"
+                "Age (18+): \n"
+                "Okay to post if I fail: \n"
+                "Hard limits on collateral: \n"
+                "Preferred timer (hours): \n"
+                "```\n"
+                "Submit both the photo and the filled text with `/submitcollateral`.\n"
+                "Nothing is saved until it’s approved."
+            ),
+            color=0x2b2d31
+        )
+        embed.set_footer(text="KinkBot")
+        await interaction.response.send_message(embed=embed)
+
+    @app_commands.command(name="submitcollateral", description="Submit collateral for staff approval")
+    @app_commands.describe(text="Collateral text", image="Optional photo")
+    async def submitcollateral(self, interaction: discord.Interaction, text: str = None, image: discord.Attachment = None):
+        if not text and not image:
+            await interaction.response.send_message("Provide text, a photo, or both.", ephemeral=True)
+            return
+
+        channel_id = await self.get_config(f"staff_channel_{interaction.guild.id}")
+        if not channel_id:
+            await interaction.response.send_message("No staff channel set.", ephemeral=True)
+            return
+
+        staff_channel = self.bot.get_channel(int(channel_id))
+        if not staff_channel:
+            await interaction.response.send_message("Staff channel not found.", ephemeral=True)
+            return
+
+        image_url = image.url if image else None
+        embed = discord.Embed(
+            title="Collateral Submission",
+            description=f"<@{interaction.user.id}> submitted collateral for approval.\n\n**Text:**\n{text or '*none*'}",
+            color=0x2b2d31
+        )
+        if image_url:
+            embed.set_image(url=image_url)
+        embed.set_footer(text="KinkBot")
+
+        view = CollateralApprovalView(interaction.user.id, text, image_url)
+        await staff_channel.send(embed=embed, view=view)
+        await interaction.response.send_message("Collateral submitted for approval.", ephemeral=True)
 
     @app_commands.command(name="tribute", description="Request a tribute log (needs staff approval)")
     @app_commands.describe(amount="Amount you sent")
@@ -268,12 +362,12 @@ class Drain(commands.Cog):
         now = datetime.datetime.utcnow().isoformat()
         async with aiosqlite.connect("drain.db") as db:
             async with db.execute(
-                "SELECT user_id, collateral FROM users WHERE timer_end < ? AND restricted = 0 AND timer_end IS NOT NULL",
+                "SELECT user_id, collateral, collateral_image FROM users WHERE timer_end < ? AND restricted = 0 AND timer_end IS NOT NULL",
                 (now,)
             ) as cursor:
                 expired = await cursor.fetchall()
 
-            for user_id, collateral in expired:
+            for user_id, collateral, image_url in expired:
                 await db.execute("UPDATE users SET restricted = 1 WHERE user_id = ?", (user_id,))
 
                 for guild in self.bot.guilds:
@@ -284,7 +378,10 @@ class Drain(commands.Cog):
                     member = guild.get_member(user_id)
                     if channel and member:
                         msg = collateral or f"<@{user_id}> failed to tribute in time."
-                        await channel.send(f"**Collateral posted**\n{msg}\n(<@{user_id}>)")
+                        embed = discord.Embed(description=f"**Collateral posted**\n{msg}\n(<@{user_id}>)", color=0x2b2d31)
+                        if image_url:
+                            embed.set_image(url=image_url)
+                        await channel.send(embed=embed)
                         break
             await db.commit()
 

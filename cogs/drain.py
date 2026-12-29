@@ -7,13 +7,25 @@ import datetime
 from datetime import timedelta
 
 class ApproveView(View):
-    def __init__(self, user_id: int, amount: float):
+    def __init__(self, user_id: int, amount: float, guild_id: int, approve_emote: str, deny_emote: str, collateral_emote: str):
         super().__init__(timeout=None)
         self.user_id = user_id
         self.amount = amount
+        self.guild_id = guild_id
 
-    @discord.ui.button(label="Approve", style=discord.ButtonStyle.green)
-    async def approve(self, interaction: discord.Interaction, button: Button):
+        approve_btn = Button(label="Approve", style=discord.ButtonStyle.secondary, emoji=approve_emote)
+        deny_btn = Button(label="Deny", style=discord.ButtonStyle.secondary, emoji=deny_emote)
+        collateral_btn = Button(label="Post Collateral", style=discord.ButtonStyle.secondary, emoji=collateral_emote)
+
+        approve_btn.callback = self.approve
+        deny_btn.callback = self.deny
+        collateral_btn.callback = self.post_collateral
+
+        self.add_item(approve_btn)
+        self.add_item(deny_btn)
+        self.add_item(collateral_btn)
+
+    async def approve(self, interaction: discord.Interaction):
         now = datetime.datetime.utcnow()
         timer_end = (now + timedelta(hours=24)).isoformat()
 
@@ -36,7 +48,8 @@ class ApproveView(View):
             f"Approved ${self.amount:.2f} for <@{self.user_id}>. New total: ${total:.2f}",
             ephemeral=True
         )
-        button.disabled = True
+        for child in self.children:
+            child.disabled = True
         await interaction.message.edit(view=self)
 
         try:
@@ -44,6 +57,53 @@ class ApproveView(View):
             await user.send(f"Your ${self.amount:.2f} tribute was approved. Timer reset.")
         except:
             pass
+
+    async def deny(self, interaction: discord.Interaction):
+        await interaction.response.send_message(
+            f"Denied tribute request from <@{self.user_id}>.",
+            ephemeral=True
+        )
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
+
+        try:
+            user = await interaction.client.fetch_user(self.user_id)
+            await user.send(f"Your ${self.amount:.2f} tribute request was denied.")
+        except:
+            pass
+
+    async def post_collateral(self, interaction: discord.Interaction):
+        async with aiosqlite.connect("drain.db") as db:
+            async with db.execute(
+                "SELECT collateral FROM users WHERE user_id = ?", (self.user_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+                collateral = row[0] if row and row[0] else f"<@{self.user_id}> collateral posted manually."
+
+            await db.execute(
+                "UPDATE users SET restricted = 1 WHERE user_id = ?", (self.user_id,)
+            )
+            await db.commit()
+
+        public_channel = None
+        async with aiosqlite.connect("drain.db") as db:
+            async with db.execute(
+                "SELECT value FROM config WHERE key = ?", (f"public_channel_{self.guild_id}",)
+            ) as cursor:
+                row = await cursor.fetchone()
+                if row:
+                    public_channel = interaction.client.get_channel(int(row[0]))
+
+        if public_channel:
+            await public_channel.send(f"**Collateral posted**\n{collateral}\n(<@{self.user_id}>)")
+            await interaction.response.send_message("Collateral posted.", ephemeral=True)
+        else:
+            await interaction.response.send_message("No public channel set.", ephemeral=True)
+
+        for child in self.children:
+            child.disabled = True
+        await interaction.message.edit(view=self)
 
 class Drain(commands.Cog):
     def __init__(self, bot):
@@ -94,11 +154,32 @@ class Drain(commands.Cog):
         await interaction.response.send_message(f"Staff channel set to {channel.mention}", ephemeral=True)
 
     @app_commands.command(name="setpublicchannel", description="Set channel where collateral gets posted")
-    @app_commands.describe(channel="Public channel for expired timers")
+    @app_commands.describe(channel="Public channel for collateral")
     @app_commands.default_permissions(administrator=True)
     async def setpublicchannel(self, interaction: discord.Interaction, channel: discord.TextChannel):
         await self.set_config(f"public_channel_{interaction.guild.id}", str(channel.id))
         await interaction.response.send_message(f"Public channel set to {channel.mention}", ephemeral=True)
+
+    @app_commands.command(name="setapproveemote", description="Set the Approve button emote")
+    @app_commands.describe(emote="Emote for Approve button")
+    @app_commands.default_permissions(administrator=True)
+    async def setapproveemote(self, interaction: discord.Interaction, emote: str):
+        await self.set_config("approve_emote", emote)
+        await interaction.response.send_message(f"Approve emote set to {emote}", ephemeral=True)
+
+    @app_commands.command(name="setdenyemote", description="Set the Deny button emote")
+    @app_commands.describe(emote="Emote for Deny button")
+    @app_commands.default_permissions(administrator=True)
+    async def setdenyemote(self, interaction: discord.Interaction, emote: str):
+        await self.set_config("deny_emote", emote)
+        await interaction.response.send_message(f"Deny emote set to {emote}", ephemeral=True)
+
+    @app_commands.command(name="setcollateralemote", description="Set the Post Collateral button emote")
+    @app_commands.describe(emote="Emote for Post Collateral button")
+    @app_commands.default_permissions(administrator=True)
+    async def setcollateralemote(self, interaction: discord.Interaction, emote: str):
+        await self.set_config("collateral_emote", emote)
+        await interaction.response.send_message(f"Collateral emote set to {emote}", ephemeral=True)
 
     @app_commands.command(name="setcollateral", description="Set your public collateral message")
     @app_commands.describe(text="What gets posted if your timer expires")
@@ -128,11 +209,26 @@ class Drain(commands.Cog):
             await interaction.response.send_message("Staff channel not found.", ephemeral=True)
             return
 
-        view = ApproveView(interaction.user.id, amount)
-        await staff_channel.send(
-            f"<@{interaction.user.id}> claims a **${amount:.2f}** tribute.",
-            view=view
+        approve_emote = await self.get_config("approve_emote") or "✅"
+        deny_emote = await self.get_config("deny_emote") or "❌"
+        collateral_emote = await self.get_config("collateral_emote") or "💀"
+
+        embed = discord.Embed(
+            title="Tribute Request",
+            description=f"<@{interaction.user.id}> claims a **${amount:.2f}** tribute.\n\nUse the buttons below.",
+            color=0x2b2d31
         )
+        embed.set_footer(text="KinkBot")
+
+        view = ApproveView(
+            interaction.user.id,
+            amount,
+            interaction.guild.id,
+            approve_emote,
+            deny_emote,
+            collateral_emote
+        )
+        await staff_channel.send(embed=embed, view=view)
         await interaction.response.send_message("Tribute request sent for approval.", ephemeral=True)
 
     @app_commands.command(name="balance", description="Check your tribute total and timer")

@@ -11,13 +11,17 @@ intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
+GUILD_ID = 1546328219316396063
+
 @bot.event
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     print("------")
     try:
-        synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} command(s)")
+        guild = discord.Object(id=GUILD_ID)
+        bot.tree.copy_global_to(guild=guild)
+        synced = await bot.tree.sync(guild=guild)
+        print(f"Synced {len(synced)} command(s) to guild")
     except Exception as e:
         print(f"Failed to sync commands: {e}")
 
